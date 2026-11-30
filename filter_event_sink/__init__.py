@@ -15,12 +15,15 @@ Main components:
 from .cloudevents import build_cloudevent
 from .config import FilterEventSinkConfig
 from .filter import FilterEventSink
+from .spool import DiskSpool, parse_retry_after
 from .thread import EventSinkThread
 
 __all__ = [
     'FilterEventSink',
     'FilterEventSinkConfig',
     'EventSinkThread',
+    'DiskSpool',
+    'parse_retry_after',
     'build_cloudevent',
 ]
 

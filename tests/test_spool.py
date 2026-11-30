@@ -1,0 +1,161 @@
+#!/usr/bin/env python
+
+"""
+Unit tests for DiskSpool and retry-after parsing
+"""
+
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from filter_event_sink.spool import DiskSpool, parse_retry_after
+
+
+class TestParseRetryAfter(unittest.TestCase):
+    """Test parse_retry_after helper"""
+
+    def test_numeric_seconds(self):
+        """Test integer and float seconds"""
+        self.assertEqual(parse_retry_after("10"), 10.0)
+        self.assertEqual(parse_retry_after("0"), 0.0)
+        self.assertEqual(parse_retry_after("2.5"), 2.5)
+        self.assertEqual(parse_retry_after(" 30 "), 30.0)
+
+    def test_http_date(self):
+        """Test HTTP date formatted Retry-After"""
+        future_dt = datetime.now(timezone.utc) + timedelta(seconds=45)
+        # Format as RFC 7231 / RFC 2822: e.g. "Wed, 21 Oct 2026 07:28:00 GMT"
+        http_date_str = future_dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        parsed = parse_retry_after(http_date_str)
+        self.assertAlmostEqual(parsed, 45.0, delta=2.0)
+
+    def test_past_http_date(self):
+        """Test past date returns 0.0 delay"""
+        past_dt = datetime.now(timezone.utc) - timedelta(seconds=10)
+        http_date_str = past_dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        self.assertEqual(parse_retry_after(http_date_str), 0.0)
+
+    def test_none_or_empty_or_invalid(self):
+        """Test None, empty string, and invalid strings return default delay"""
+        self.assertEqual(parse_retry_after(None, default_delay=5.0), 5.0)
+        self.assertEqual(parse_retry_after("", default_delay=5.0), 5.0)
+        self.assertEqual(parse_retry_after("   ", default_delay=5.0), 5.0)
+        self.assertEqual(parse_retry_after("invalid-text", default_delay=5.0), 5.0)
+
+
+class TestDiskSpool(unittest.TestCase):
+    """Test DiskSpool operations"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="test_spool_")
+
+    def tearDown(self):
+        if os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir)
+
+    def test_write_and_peek_batch(self):
+        """Test writing a batch and peeking it back"""
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+
+        events = [{"id": "evt-1", "type": "test", "data": {"key": "val"}}]
+        batch_id = "test-batch-uuid-1"
+
+        spooled = spool.write_batch(events=events, batch_id=batch_id)
+        self.assertEqual(spooled.batch_id, batch_id)
+        self.assertEqual(spooled.events, events)
+        self.assertEqual(spool.count(), 1)
+        self.assertGreater(spool.total_bytes(), 0)
+
+        # Peek oldest batch
+        peeked = spool.peek_oldest()
+        self.assertIsNotNone(peeked)
+        self.assertEqual(peeked.batch_id, batch_id)
+        self.assertEqual(peeked.events, events)
+        self.assertEqual(peeked.file_path, spooled.file_path)
+
+    def test_fifo_ordering(self):
+        """Test that batches are read in oldest-first order"""
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+
+        batch_ids = [f"batch-{i}" for i in range(5)]
+        for b_id in batch_ids:
+            spool.write_batch(events=[{"id": b_id}], batch_id=b_id)
+            time.sleep(0.002)  # small pause to ensure distinct timestamp
+
+        self.assertEqual(spool.count(), 5)
+
+        # Remove each batch and verify FIFO ordering
+        for expected_id in batch_ids:
+            peeked = spool.peek_oldest()
+            self.assertIsNotNone(peeked)
+            self.assertEqual(peeked.batch_id, expected_id)
+            removed = spool.remove_batch(peeked.file_path)
+            self.assertTrue(removed)
+
+        self.assertEqual(spool.count(), 0)
+        self.assertIsNone(spool.peek_oldest())
+
+    def test_capacity_enforcement_drops_oldest(self):
+        """Test that exceeding max_bytes drops oldest batches and updates counters"""
+        # Small max_bytes allowing roughly ~2 batches
+        single_event = [{"id": "e", "data": "x" * 200}]
+        temp_spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+        sample = temp_spool.write_batch(events=single_event, batch_id="sample")
+        batch_size = sample.size_bytes
+        temp_spool.remove_batch(sample.file_path)
+
+        # Set max_bytes to hold exactly 2 batches
+        max_bytes = batch_size * 2 + 10
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=max_bytes)
+
+        # Write 4 batches
+        for i in range(4):
+            spool.write_batch(events=single_event, batch_id=f"batch-{i}")
+            time.sleep(0.002)
+
+        # Total batches stored should be at most 2
+        self.assertLessEqual(spool.total_bytes(), max_bytes)
+        self.assertEqual(spool.count(), 2)
+
+        # Dropped count should be 2
+        self.assertEqual(spool.dropped_batches_count, 2)
+        self.assertEqual(spool.dropped_events_count, 2)
+
+        # Oldest batches (batch-0, batch-1) should have been dropped; batch-2 and batch-3 remain
+        peeked1 = spool.peek_oldest()
+        self.assertEqual(peeked1.batch_id, "batch-2")
+        spool.remove_batch(peeked1.file_path)
+
+        peeked2 = spool.peek_oldest()
+        self.assertEqual(peeked2.batch_id, "batch-3")
+
+    def test_stale_tmp_cleanup_on_startup(self):
+        """Test that leftover .tmp files are cleaned up on initialization"""
+        stale_tmp = os.path.join(self.temp_dir, "batch_000000000_leftover.json.tmp")
+        with open(stale_tmp, "w") as f:
+            f.write("partial")
+
+        self.assertTrue(os.path.exists(stale_tmp))
+
+        # Initialize DiskSpool
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+        self.assertFalse(os.path.exists(stale_tmp))
+        self.assertEqual(spool.count(), 0)
+
+    def test_unwritable_directory_raises(self):
+        """Test that non-writable directory raises PermissionError"""
+        # Non-writable path
+        unwritable_dir = (
+            "/proc/invalid_spool_test"
+            if os.path.exists("/proc")
+            else "/nonexistent_root_dir/spool"
+        )
+        with self.assertRaises((PermissionError, OSError)):
+            DiskSpool(spool_dir=unwritable_dir, max_bytes=1024)
+
+
+if __name__ == "__main__":
+    unittest.main()

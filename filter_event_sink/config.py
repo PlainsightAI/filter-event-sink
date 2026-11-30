@@ -46,6 +46,12 @@ class FilterEventSinkConfig(FilterConfig):
     request_timeout_seconds: float = 30.0
     max_retries: int = 3
     retry_backoff_base: float = 2.0
+    max_retry_backoff_seconds: float = 60.0
+
+    # On-Disk Spool Configuration (optional, durability)
+    # Environment variables: FILTER_SPOOL_DIR / FILTER_SPOOL_PATH, FILTER_SPOOL_MAX_BYTES
+    spool_dir: str = ''
+    spool_max_bytes: int = 100 * 1024 * 1024  # 100 MiB default spool size cap
 
     # Compression
     enable_gzip: bool = True
@@ -121,6 +127,29 @@ class FilterEventSinkConfig(FilterConfig):
                 f"setting to default (6)"
             )
             config.gzip_compression_level = 6
+
+        # Normalize spool configuration
+        # Support spool_path as alias for spool_dir
+        if hasattr(config, 'spool_path') and config.spool_path and not config.spool_dir:
+            config.spool_dir = str(config.spool_path)
+
+        if config.spool_dir:
+            config.spool_dir = str(config.spool_dir).strip()
+        else:
+            config.spool_dir = ''
+
+        if not isinstance(config.spool_max_bytes, int) or config.spool_max_bytes <= 0:
+            logger.warning(
+                f"Invalid spool_max_bytes ({config.spool_max_bytes}), "
+                f"setting to default (100 MiB)"
+            )
+            config.spool_max_bytes = 100 * 1024 * 1024
+
+        if (
+            not isinstance(config.max_retry_backoff_seconds, (int, float))
+            or config.max_retry_backoff_seconds <= 0
+        ):
+            config.max_retry_backoff_seconds = 60.0
 
         # validate sources
         for source in config.sources or []:

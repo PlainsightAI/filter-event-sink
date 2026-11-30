@@ -187,7 +187,11 @@ class TestCloudEventFrameId(unittest.TestCase):
         event = {
             'filter_name': 'TestFilter',
             'topic': 'events',
-            'data': {'id': 7, 'meta': {'src': 's3://bucket/nested/path/original.mp4'}, 'class': 'person'},
+            'data': {
+                'id': 7,
+                'meta': {'src': 's3://bucket/nested/path/original.mp4'},
+                'class': 'person',
+            },
         }
 
         cloudevent = build_cloudevent(
@@ -196,9 +200,13 @@ class TestCloudEventFrameId(unittest.TestCase):
             event_source_base='filter://',
         )
 
-        self.assertEqual(cloudevent['sourceuri'], 's3://bucket/nested/path/original.mp4')
+        self.assertEqual(
+            cloudevent['sourceuri'], 's3://bucket/nested/path/original.mp4'
+        )
         # meta should also remain in data
-        self.assertEqual(cloudevent['data']['meta']['src'], 's3://bucket/nested/path/original.mp4')
+        self.assertEqual(
+            cloudevent['data']['meta']['src'], 's3://bucket/nested/path/original.mp4'
+        )
 
     def test_no_source_uri_no_extension(self):
         """Test that sourceuri extension is absent when meta.src is missing, None, blank,
@@ -227,10 +235,15 @@ class TestCloudEventFrameId(unittest.TestCase):
         event = {
             'filter_name': 'TestFilter',
             'topic': 'events',
-            'data': {'id': 7, 'meta': {'src': 'file://cars.mp4', 'src_frame': 45, 'src_seconds': 1.5}},
+            'data': {
+                'id': 7,
+                'meta': {'src': 'file://cars.mp4', 'src_frame': 45, 'src_seconds': 1.5},
+            },
         }
         cloudevent = build_cloudevent(
-            event=event, pipeline_id='test-pipeline-id', event_source_base='filter://',
+            event=event,
+            pipeline_id='test-pipeline-id',
+            event_source_base='filter://',
         )
         self.assertEqual(cloudevent['sourceframe'], '45')
         self.assertEqual(cloudevent['sourceseconds'], '1.5')
@@ -242,11 +255,14 @@ class TestCloudEventFrameId(unittest.TestCase):
         """Frame 0 (a falsy but valid index) must still be promoted — the guard is `is not None`,
         not truthiness."""
         event = {
-            'filter_name': 'TestFilter', 'topic': 'events',
+            'filter_name': 'TestFilter',
+            'topic': 'events',
             'data': {'meta': {'src_frame': 0, 'src_seconds': 0.0}},
         }
         cloudevent = build_cloudevent(
-            event=event, pipeline_id='test-pipeline-id', event_source_base='filter://',
+            event=event,
+            pipeline_id='test-pipeline-id',
+            event_source_base='filter://',
         )
         self.assertEqual(cloudevent['sourceframe'], '0')
         self.assertEqual(cloudevent['sourceseconds'], '0.0')
@@ -256,15 +272,19 @@ class TestCloudEventFrameId(unittest.TestCase):
         (bool is an int subclass and must be rejected; already-string values too)."""
         for data in (
             {'class': 'person'},
-            {'meta': {'src': 'file://x.mp4'}},                    # no position keys
+            {'meta': {'src': 'file://x.mp4'}},  # no position keys
             {'meta': {'src_frame': None, 'src_seconds': None}},
             {'meta': {'src_frame': True, 'src_seconds': False}},  # bool rejected
-            {'meta': {'src_frame': '45', 'src_seconds': '1.5'}},  # already-string rejected
+            {
+                'meta': {'src_frame': '45', 'src_seconds': '1.5'}
+            },  # already-string rejected
             {'meta': {'src_frame': [1], 'src_seconds': {'x': 1}}},
         ):
             event = {'filter_name': 'TestFilter', 'topic': 'events', 'data': data}
             cloudevent = build_cloudevent(
-                event=event, pipeline_id='test-pipeline-id', event_source_base='filter://',
+                event=event,
+                pipeline_id='test-pipeline-id',
+                event_source_base='filter://',
             )
             self.assertNotIn('sourceframe', cloudevent)
             self.assertNotIn('sourceseconds', cloudevent)

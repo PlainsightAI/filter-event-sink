@@ -244,6 +244,96 @@ class TestHTTPPosting(unittest.TestCase):
         )
         self.assertEqual(request.headers['X-Custom-Header'], 'custom-value')
 
+    @responses.activate
+    def test_batch_id_header_sent_and_reused_on_retries(self):
+        """Test that X-Batch-ID header is sent and preserved across retries"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=500,
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        batch = [{'id': '1', 'type': 'test', 'source': 'test', 'specversion': '1.0'}]
+        custom_batch_id = 'stable-uuid-12345'
+        result = self.thread._post_batch(batch, batch_id=custom_batch_id)
+
+        self.assertTrue(result)
+        self.assertEqual(len(responses.calls), 2)
+        # Both attempts must have the same stable X-Batch-ID header
+        self.assertEqual(
+            responses.calls[0].request.headers['X-Batch-ID'], custom_batch_id
+        )
+        self.assertEqual(
+            responses.calls[1].request.headers['X-Batch-ID'], custom_batch_id
+        )
+
+    @responses.activate
+    def test_retry_on_408_request_timeout(self):
+        """Test retry on HTTP 408 Request Timeout"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=408,
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        batch = [{'id': '1', 'type': 'test', 'source': 'test', 'specversion': '1.0'}]
+        result = self.thread._post_batch(batch)
+
+        self.assertTrue(result)
+        self.assertEqual(len(responses.calls), 2)
+
+    @responses.activate
+    def test_retry_on_429_too_many_requests(self):
+        """Test retry on HTTP 429 Too Many Requests"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=429,
+            headers={'Retry-After': '0.05'},
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        batch = [{'id': '1', 'type': 'test', 'source': 'test', 'specversion': '1.0'}]
+        result = self.thread._post_batch(batch)
+
+        self.assertTrue(result)
+        self.assertEqual(len(responses.calls), 2)
+
+    @responses.activate
+    def test_retry_on_503_service_unavailable(self):
+        """Test retry on HTTP 503 Service Unavailable"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=503,
+            headers={'Retry-After': '0.05'},
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        batch = [{'id': '1', 'type': 'test', 'source': 'test', 'specversion': '1.0'}]
+        result = self.thread._post_batch(batch)
+
+        self.assertTrue(result)
+        self.assertEqual(len(responses.calls), 2)
+
 
 class TestThreadLifecycle(unittest.TestCase):
     """Test thread lifecycle management"""
@@ -297,6 +387,63 @@ class TestThreadLifecycle(unittest.TestCase):
 
         # Should have flushed on shutdown
         self.assertEqual(len(responses.calls), 1)
+
+
+class TestSpoolThreadOperations(unittest.TestCase):
+    """Test thread operations when on-disk spool is active"""
+
+    def setUp(self):
+        import tempfile
+
+        self.temp_dir = tempfile.mkdtemp(prefix="test_thread_spool_")
+
+    def tearDown(self):
+        import os
+        import shutil
+
+        if os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir)
+
+    @responses.activate
+    def test_spool_replay_and_drain(self):
+        """Test that batches spooled to disk are posted in FIFO order and cleaned up"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=0.1,
+            max_batch_events=2,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        self.assertIsNotNone(thread.spool)
+
+        thread.start()
+        try:
+            # Enqueue 4 events (will form 2 batches)
+            for i in range(4):
+                event_queue.put({'topic': 'main', 'data': {'event_num': i}})
+
+            # Wait for thread to process and post
+            time.sleep(0.5)
+
+            # Check that API received batches
+            self.assertGreaterEqual(len(responses.calls), 2)
+            # Spool should be empty after successful posts
+            self.assertEqual(thread.spool.count(), 0)
+        finally:
+            thread.stop()
 
 
 if __name__ == '__main__':

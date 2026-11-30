@@ -102,6 +102,8 @@ source .env && make run-image
 | `enable_gzip` | `FILTER_ENABLE_GZIP` | `true` | Enable gzip compression |
 | `request_timeout_seconds` | `FILTER_REQUEST_TIMEOUT_SECONDS` | `30.0` | HTTP request timeout |
 | `max_retries` | `FILTER_MAX_RETRIES` | `3` | Max retry attempts |
+| `spool_dir` | `FILTER_SPOOL_DIR` | `""` | On-disk spool directory for durability |
+| `spool_max_bytes` | `FILTER_SPOOL_MAX_BYTES` | `104857600` | Max spool size in bytes (100 MiB) |
 
 ## Event Formats
 

@@ -82,6 +82,10 @@ FILTER_API_CUSTOM_HEADERS: "X-Scope-OrgID: your-org-id"  # Your organization ID
 - `FILTER_MAX_RETRIES`: Max retry attempts (default: `3`)
 - `FILTER_RETRY_BACKOFF_BASE`: Backoff multiplier (default: `2.0`)
 
+**Spooling & Durability**:
+- `FILTER_SPOOL_DIR`: Path to directory on disk for bounded spooling (default: `""` / disabled)
+- `FILTER_SPOOL_MAX_BYTES`: Maximum size in bytes for the on-disk spool (default: `104857600` = 100 MiB)
+
 **Compression**:
 - `FILTER_ENABLE_GZIP`: Enable gzip compression (default: `true`)
 - `FILTER_GZIP_COMPRESSION_LEVEL`: Compression level 1-9 (default: `6`)

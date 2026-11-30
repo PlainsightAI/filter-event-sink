@@ -136,7 +136,9 @@ class FilterEventSink(Filter):
                 prefixed_key = f'filter_{key}'
                 if prefixed_key not in merged:
                     merged[prefixed_key] = value
-                    logger.debug(f"Key collision for '{key}': preserved as '{prefixed_key}'")
+                    logger.debug(
+                        f"Key collision for '{key}': preserved as '{prefixed_key}'"
+                    )
             else:
                 merged[key] = value
 

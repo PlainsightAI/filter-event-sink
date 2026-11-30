@@ -59,7 +59,9 @@ def build_cloudevent(
             if isinstance(src_frame, int) and not isinstance(src_frame, bool):
                 source_frame = str(src_frame)
             src_seconds = meta.get('src_seconds')
-            if isinstance(src_seconds, (int, float)) and not isinstance(src_seconds, bool):
+            if isinstance(src_seconds, (int, float)) and not isinstance(
+                src_seconds, bool
+            ):
                 source_seconds = repr(float(src_seconds))
 
     # Build CloudEvent
