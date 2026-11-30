@@ -11,8 +11,9 @@ Provides bounded, size-capped on-disk spooling for CloudEvents batches:
 import email.utils
 import json
 import logging
+import math
 import os
-import shutil
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 DEFAULT_SPOOL_MAX_BYTES = 100 * 1024 * 1024  # 100 MiB default spool size cap
+SAFE_BATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
 
 def parse_retry_after(retry_after: Optional[str], default_delay: float = 1.0) -> float:
@@ -33,7 +35,7 @@ def parse_retry_after(retry_after: Optional[str], default_delay: float = 1.0) ->
     - HTTP date format (RFC 7231 / RFC 2822): e.g. "Wed, 21 Oct 2026 07:28:00 GMT"
 
     Returns:
-        Delay in seconds (float >= 0.0)
+        Delay in seconds (finite float >= 0.0)
     """
     if not retry_after:
         return default_delay
@@ -45,17 +47,23 @@ def parse_retry_after(retry_after: Optional[str], default_delay: float = 1.0) ->
     # Try numeric seconds first
     try:
         val = float(retry_after_str)
-        return max(0.0, val)
+        if math.isfinite(val):
+            return max(0.0, val)
+        return default_delay
     except ValueError:
         pass
 
     # Try parsing as HTTP-date
     try:
         dt = email.utils.parsedate_to_datetime(retry_after_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         delay = (dt - now).total_seconds()
-        return max(0.0, delay)
-    except Exception as e:
+        if math.isfinite(delay):
+            return max(0.0, delay)
+        return default_delay
+    except (ValueError, TypeError) as e:
         logger.debug(f"Failed to parse Retry-After header '{retry_after_str}': {e}")
         return default_delay
 
@@ -89,6 +97,7 @@ class DiskSpool:
         self.spool_dir = os.path.abspath(spool_dir)
         self.max_bytes = max(1, int(max_bytes))
         self._lock = threading.Lock()
+        self._last_timestamp_ns = 0
 
         # Metrics / Counters
         self.dropped_batches_count = 0
@@ -168,19 +177,20 @@ class DiskSpool:
         """
         batch_files = self._get_batch_files_unlocked()
 
-        while batch_files and (self.total_spool_bytes + new_bytes > self.max_bytes):
-            oldest_file = batch_files.pop(0)
+        for oldest_file in batch_files:
+            if self.total_spool_bytes + new_bytes <= self.max_bytes:
+                break
             oldest_path = os.path.join(self.spool_dir, oldest_file)
 
             try:
                 file_size = os.path.getsize(oldest_path)
-                # Read batch to count dropped events
                 event_count = 0
                 try:
                     with open(oldest_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                         events = data.get("events", [])
-                        event_count = len(events)
+                        if isinstance(events, list):
+                            event_count = len(events)
                 except Exception:
                     event_count = 1  # Fallback estimate
 
@@ -218,15 +228,13 @@ class DiskSpool:
         if created_at is None:
             created_at = time.time()
 
-        timestamp_ns = time.time_ns()
-        filename = f"batch_{timestamp_ns:020d}_{batch_id}.json"
-        tmp_filename = f"{filename}.tmp"
-
-        tmp_path = os.path.join(self.spool_dir, tmp_filename)
-        final_path = os.path.join(self.spool_dir, filename)
+        # Sanitize batch_id for safe filenames
+        clean_batch_id = (
+            str(batch_id) if SAFE_BATCH_ID_RE.match(str(batch_id)) else "batch"
+        )
 
         payload_dict = {
-            "batch_id": batch_id,
+            "batch_id": str(batch_id),
             "created_at": created_at,
             "events": events,
         }
@@ -234,18 +242,51 @@ class DiskSpool:
         file_size = len(payload_bytes)
 
         with self._lock:
+            # If a single batch is larger than max_bytes, drop it without wiping existing spool
+            if file_size > self.max_bytes:
+                self.dropped_batches_count += 1
+                self.dropped_events_count += len(events)
+                logger.warning(
+                    f"Batch {batch_id} ({file_size} bytes, {len(events)} events) exceeds "
+                    f"spool max_bytes ({self.max_bytes}); dropping batch without evicting existing spool."
+                )
+                return SpooledBatch(
+                    file_path="",
+                    batch_id=str(batch_id),
+                    events=events,
+                    created_at=created_at,
+                    size_bytes=0,
+                )
+
             # Enforce capacity before writing new batch
             self._enforce_capacity(file_size)
 
-            # Write to .tmp file first
-            with open(tmp_path, "wb") as f:
-                f.write(payload_bytes)
-                f.flush()
-                os.fsync(f.fileno())
+            # Monotonic timestamp_ns inside lock
+            timestamp_ns = max(time.time_ns(), self._last_timestamp_ns + 1)
+            self._last_timestamp_ns = timestamp_ns
 
-            # Atomic rename
-            os.replace(tmp_path, final_path)
-            self.total_spool_bytes += file_size
+            filename = f"batch_{timestamp_ns:020d}_{clean_batch_id}.json"
+            tmp_filename = f"{filename}.tmp"
+            tmp_path = os.path.join(self.spool_dir, tmp_filename)
+            final_path = os.path.join(self.spool_dir, filename)
+
+            try:
+                # Write to .tmp file first
+                with open(tmp_path, "wb") as f:
+                    f.write(payload_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+
+                # Atomic rename
+                os.replace(tmp_path, final_path)
+                self.total_spool_bytes += file_size
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
 
             logger.debug(
                 f"Spooled batch {batch_id} ({len(events)} events, {file_size} bytes) "
@@ -254,7 +295,7 @@ class DiskSpool:
 
         return SpooledBatch(
             file_path=final_path,
-            batch_id=batch_id,
+            batch_id=str(batch_id),
             events=events,
             created_at=created_at,
             size_bytes=file_size,
@@ -262,45 +303,56 @@ class DiskSpool:
 
     def peek_oldest(self) -> Optional[SpooledBatch]:
         """
-        Peek at the oldest batch without removing it.
+        Peek at the oldest valid batch without removing it.
+        Advances past and removes corrupted/unreadable files.
 
         Returns:
-            SpooledBatch or None if spool is empty
+            SpooledBatch or None if spool has no readable batches
         """
         with self._lock:
-            batch_files = self._get_batch_files_unlocked()
-            if not batch_files:
-                return None
+            for oldest_file in self._get_batch_files_unlocked():
+                oldest_path = os.path.join(self.spool_dir, oldest_file)
 
-            oldest_file = batch_files[0]
-            oldest_path = os.path.join(self.spool_dir, oldest_file)
-
-            try:
-                with open(oldest_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-
-                batch_id = data.get("batch_id")
-                created_at = data.get("created_at", 0.0)
-                events = data.get("events", [])
-                file_size = os.path.getsize(oldest_path)
-
-                return SpooledBatch(
-                    file_path=oldest_path,
-                    batch_id=batch_id,
-                    events=events,
-                    created_at=created_at,
-                    size_bytes=file_size,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Corrupted or unreadable spool file '{oldest_path}': {e}. Removing."
-                )
                 try:
-                    os.remove(oldest_path)
-                    self._recalculate_total_bytes()
-                except OSError:
-                    pass
-                return None
+                    with open(oldest_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+
+                    if not isinstance(data, dict):
+                        raise ValueError("Spool payload must be a JSON object")
+
+                    batch_id = data.get("batch_id")
+                    created_at = data.get("created_at", 0.0)
+                    events = data.get("events")
+
+                    if not isinstance(batch_id, str) or not batch_id:
+                        raise ValueError("Invalid or missing 'batch_id'")
+                    if not isinstance(events, list):
+                        raise ValueError("Invalid or missing 'events' list")
+
+                    file_size = os.path.getsize(oldest_path)
+
+                    return SpooledBatch(
+                        file_path=oldest_path,
+                        batch_id=batch_id,
+                        events=events,
+                        created_at=(
+                            float(created_at)
+                            if isinstance(created_at, (int, float))
+                            else 0.0
+                        ),
+                        size_bytes=file_size,
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"Corrupted or unreadable spool file '{oldest_path}': {e}. Removing."
+                    )
+                    self.dropped_batches_count += 1
+                    try:
+                        os.remove(oldest_path)
+                        self._recalculate_total_bytes()
+                    except OSError:
+                        break
+            return None
 
     def remove_batch(self, file_path: str) -> bool:
         """
@@ -312,6 +364,9 @@ class DiskSpool:
         Returns:
             True if removed successfully, False otherwise
         """
+        if not file_path:
+            return False
+
         with self._lock:
             try:
                 if os.path.exists(file_path):
@@ -340,12 +395,13 @@ class DiskSpool:
         """Delete all spooled batches (primarily for test cleanup)"""
         with self._lock:
             for fname in os.listdir(self.spool_dir):
-                fpath = os.path.join(self.spool_dir, fname)
-                try:
-                    if os.path.isfile(fpath):
-                        os.remove(fpath)
-                    elif os.path.isdir(fpath):
-                        shutil.rmtree(fpath)
-                except OSError:
-                    pass
+                if fname.startswith("batch_") and (
+                    fname.endswith(".json") or fname.endswith(".json.tmp")
+                ):
+                    fpath = os.path.join(self.spool_dir, fname)
+                    try:
+                        if os.path.isfile(fpath):
+                            os.remove(fpath)
+                    except OSError:
+                        pass
             self.total_spool_bytes = 0

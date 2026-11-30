@@ -161,10 +161,12 @@ class EventSinkThread(Thread):
         except queue.Empty:
             return
 
-        # Drain any remaining queued events immediately without blocking
-        while True:
+        # Drain remaining queued events up to max_batch_events without blocking
+        drained = 0
+        while not self.stop_evt.is_set() and drained < self.config.max_batch_events:
             try:
                 event = self.event_queue.get_nowait()
+                drained += 1
                 self._add_event_to_batch(event)
                 if self._should_flush():
                     self._flush_batch()
@@ -230,11 +232,17 @@ class EventSinkThread(Thread):
 
         if self.spool:
             # Durable on-disk spool
-            self.spool.write_batch(events=events, batch_id=batch_id)
-            logger.debug(
-                f"Flushed batch {batch_id} ({batch_count} events, {batch_size} bytes) to on-disk spool"
-            )
-            return True
+            try:
+                self.spool.write_batch(events=events, batch_id=batch_id)
+                logger.debug(
+                    f"Flushed batch {batch_id} ({batch_count} events, {batch_size} bytes) to on-disk spool"
+                )
+                return True
+            except OSError as e:
+                logger.error(
+                    f"Failed to write batch {batch_id} to spool ({e}); falling back to direct POST"
+                )
+                return self._post_batch(events, batch_id=batch_id)
         else:
             # Fallback in-memory mode: preserve FIFO ordering
             if self.in_memory_batch is not None:
@@ -351,7 +359,7 @@ class EventSinkThread(Thread):
             retry_after_delay = parse_retry_after(response.headers.get('Retry-After'))
 
         if retry_after_delay is not None:
-            delay = retry_after_delay
+            delay = min(retry_after_delay, self.config.max_retry_backoff_seconds)
             logger.warning(
                 f"Received HTTP {status_code} with Retry-After: {delay:.1f}s for batch {batch_id} "
                 f"(attempt {self.consecutive_failures})"
