@@ -236,18 +236,20 @@ class EventSinkThread(Thread):
             )
             return True
         else:
-            # Fallback in-memory mode
-            if self.in_memory_batch is None:
-                self.in_memory_batch = {
-                    'batch_id': batch_id,
-                    'events': events,
-                    'created_at': time.time(),
-                }
-                return True
-            else:
-                # If an in-memory batch is already awaiting retry, append/post
-                # Post in-memory batch directly
-                return self._post_batch(events, batch_id=batch_id)
+            # Fallback in-memory mode: preserve FIFO ordering
+            if self.in_memory_batch is not None:
+                prev = self.in_memory_batch
+                self.in_memory_batch = None
+                self.consecutive_failures = 0
+                self.next_retry_time = 0.0
+                self._post_batch(prev['events'], batch_id=prev['batch_id'])
+
+            self.in_memory_batch = {
+                'batch_id': batch_id,
+                'events': events,
+                'created_at': time.time(),
+            }
+            return True
 
     def _process_pending_batches(self) -> None:
         """Process pending batches from spool or in-memory holding serially"""
@@ -421,6 +423,13 @@ class EventSinkThread(Thread):
                 return True
 
             if self._is_retryable_status(status_code, exc):
+                reason = (
+                    f"exception ({exc})" if exc is not None else f"HTTP {status_code}"
+                )
+                logger.warning(
+                    f"Transient failure ({reason}) for batch {batch_id} on attempt "
+                    f"{attempt + 1}/{self.config.max_retries}"
+                )
                 retry_after_delay = None
                 if response is not None and 'Retry-After' in response.headers:
                     retry_after_delay = parse_retry_after(
@@ -429,11 +438,17 @@ class EventSinkThread(Thread):
 
                 if attempt < self.config.max_retries - 1:
                     if retry_after_delay is not None:
-                        sleep_time = retry_after_delay
+                        sleep_time = min(
+                            retry_after_delay, self.config.max_retry_backoff_seconds
+                        )
                     else:
-                        sleep_time = self.config.retry_backoff_base**attempt
-                    logger.info(f"Retrying batch {batch_id} in {sleep_time}s...")
-                    time.sleep(sleep_time)
+                        sleep_time = min(
+                            self.config.max_retry_backoff_seconds,
+                            self.config.retry_backoff_base**attempt,
+                        )
+                    logger.info(f"Retrying batch {batch_id} in {sleep_time:.1f}s...")
+                    if self.stop_evt.wait(timeout=sleep_time):
+                        break
                     continue
                 else:
                     break
@@ -470,8 +485,14 @@ class EventSinkThread(Thread):
                     )
                     break
         elif self.in_memory_batch:
-            status_code, response, exc = self._send_batch_request(
-                self.in_memory_batch['events'], self.in_memory_batch['batch_id']
+            success = self._post_batch(
+                self.in_memory_batch['events'],
+                batch_id=self.in_memory_batch['batch_id'],
             )
-            if status_code == 202:
+            if success:
                 self.in_memory_batch = None
+            else:
+                logger.error(
+                    f"Shutdown: Failed to deliver in-memory batch "
+                    f"{self.in_memory_batch['batch_id']} after retries"
+                )

@@ -8,6 +8,8 @@ import uuid
 
 from openfilter.filter_runtime.filter import FilterConfig
 
+from .spool import DEFAULT_SPOOL_MAX_BYTES
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,7 +53,7 @@ class FilterEventSinkConfig(FilterConfig):
     # On-Disk Spool Configuration (optional, durability)
     # Environment variables: FILTER_SPOOL_DIR / FILTER_SPOOL_PATH, FILTER_SPOOL_MAX_BYTES
     spool_dir: str = ''
-    spool_max_bytes: int = 100 * 1024 * 1024  # 100 MiB default spool size cap
+    spool_max_bytes: int = DEFAULT_SPOOL_MAX_BYTES  # 100 MiB default spool size cap
 
     # Compression
     enable_gzip: bool = True
@@ -138,15 +140,20 @@ class FilterEventSinkConfig(FilterConfig):
         else:
             config.spool_dir = ''
 
-        if not isinstance(config.spool_max_bytes, int) or config.spool_max_bytes <= 0:
+        if (
+            isinstance(config.spool_max_bytes, bool)
+            or not isinstance(config.spool_max_bytes, int)
+            or config.spool_max_bytes <= 0
+        ):
             logger.warning(
                 f"Invalid spool_max_bytes ({config.spool_max_bytes}), "
                 f"setting to default (100 MiB)"
             )
-            config.spool_max_bytes = 100 * 1024 * 1024
+            config.spool_max_bytes = DEFAULT_SPOOL_MAX_BYTES
 
         if (
-            not isinstance(config.max_retry_backoff_seconds, (int, float))
+            isinstance(config.max_retry_backoff_seconds, bool)
+            or not isinstance(config.max_retry_backoff_seconds, (int, float))
             or config.max_retry_backoff_seconds <= 0
         ):
             config.max_retry_backoff_seconds = 60.0

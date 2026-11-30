@@ -445,6 +445,179 @@ class TestSpoolThreadOperations(unittest.TestCase):
         finally:
             thread.stop()
 
+    @responses.activate
+    def test_client_error_4xx_discarded_from_spool(self):
+        """Test that non-retryable 4xx client errors discard batch from spool"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=400,
+            json={'error': 'Invalid CloudEvent format'},
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=0.1,
+            max_batch_events=2,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        thread.start()
+        try:
+            event_queue.put({'topic': 'main', 'data': {'bad': 'event'}})
+            time.sleep(0.5)
+
+            # API called once with 400
+            self.assertEqual(len(responses.calls), 1)
+            # Batch should be discarded from spool, not retried
+            self.assertEqual(thread.spool.count(), 0)
+        finally:
+            thread.stop()
+
+    def test_spool_init_failure_falls_back_to_in_memory(self):
+        """Test that DiskSpool init failure falls back to in-memory mode gracefully"""
+        from unittest.mock import patch
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        with patch(
+            "filter_event_sink.thread.DiskSpool",
+            side_effect=PermissionError("Permission denied"),
+        ):
+            thread = EventSinkThread(
+                event_queue=Queue(), config=config, stop_evt=Event()
+            )
+            # Thread should start in in-memory mode without raising
+            self.assertIsNone(thread.spool)
+
+    @responses.activate
+    def test_shutdown_delivery_pass_with_spool(self):
+        """Test that spooled batches are attempted to be delivered on shutdown"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=100.0,  # Long flush interval
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        event_queue.put({'topic': 'main', 'data': {'shutdown_event': 1}})
+
+        thread.start()
+        time.sleep(0.05)
+        thread.stop()
+
+        # Shutdown flush should have delivered the batch
+        self.assertEqual(len(responses.calls), 1)
+        self.assertEqual(thread.spool.count(), 0)
+
+
+class TestInMemoryFallbackOperations(unittest.TestCase):
+    """Test thread operations when in fallback in-memory mode"""
+
+    @responses.activate
+    def test_in_memory_fallback_fifo_ordering(self):
+        """Test that in-memory fallback maintains FIFO ordering when multiple flushes occur"""
+        received_batches = []
+
+        def capture_callback(request):
+            body = request.body
+            if request.headers.get("Content-Encoding") == "gzip":
+                import gzip
+
+                body = gzip.decompress(body)
+            data = json.loads(body)
+            received_batches.append(data[0]["data"]["batch_index"])
+            return (202, {}, "")
+
+        responses.add_callback(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            callback=capture_callback,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='',  # In-memory mode
+            max_batch_events=1,
+            flush_interval_seconds=0.05,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        self.assertIsNone(thread.spool)
+
+        thread.start()
+        try:
+            for i in range(3):
+                event_queue.put({'topic': 'main', 'data': {'batch_index': i}})
+                time.sleep(0.02)
+
+            time.sleep(0.5)
+            self.assertEqual(received_batches, [0, 1, 2])
+        finally:
+            thread.stop()
+
+    @responses.activate
+    def test_shutdown_delivery_pass_with_in_memory(self):
+        """Test that in-memory batch is delivered on shutdown"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='',
+            flush_interval_seconds=100.0,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        event_queue.put({'topic': 'main', 'data': {'in_memory_shutdown': 1}})
+
+        thread.start()
+        time.sleep(0.05)
+        thread.stop()
+
+        self.assertEqual(len(responses.calls), 1)
+        self.assertIsNone(thread.in_memory_batch)
+
 
 if __name__ == '__main__':
     unittest.main()

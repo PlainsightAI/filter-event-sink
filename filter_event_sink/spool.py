@@ -21,6 +21,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SPOOL_MAX_BYTES = 100 * 1024 * 1024  # 100 MiB default spool size cap
+
 
 def parse_retry_after(retry_after: Optional[str], default_delay: float = 1.0) -> float:
     """
@@ -83,7 +85,7 @@ class DiskSpool:
     - Drop accounting: increments dropped_batches_count and dropped_events_count
     """
 
-    def __init__(self, spool_dir: str, max_bytes: int = 100 * 1024 * 1024):
+    def __init__(self, spool_dir: str, max_bytes: int = DEFAULT_SPOOL_MAX_BYTES):
         self.spool_dir = os.path.abspath(spool_dir)
         self.max_bytes = max(1, int(max_bytes))
         self._lock = threading.Lock()

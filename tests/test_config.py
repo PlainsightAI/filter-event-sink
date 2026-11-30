@@ -121,6 +121,26 @@ class TestFilterEventSinkConfig(unittest.TestCase):
         normalized_invalid = FilterEventSink.normalize_config(config_invalid_bytes)
         self.assertEqual(normalized_invalid.spool_max_bytes, 100 * 1024 * 1024)
 
+        # Test boolean spool_max_bytes reset to default
+        config_bool_bytes = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_max_bytes=True,
+        )
+        normalized_bool = FilterEventSink.normalize_config(config_bool_bytes)
+        self.assertEqual(normalized_bool.spool_max_bytes, 100 * 1024 * 1024)
+
+        # Test boolean max_retry_backoff_seconds reset to default
+        config_bool_backoff = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            max_retry_backoff_seconds=True,
+        )
+        normalized_backoff = FilterEventSink.normalize_config(config_bool_backoff)
+        self.assertEqual(normalized_backoff.max_retry_backoff_seconds, 60.0)
+
     def test_batch_size_capping(self):
         """Test that batch size is capped to API limit"""
         config = FilterEventSinkConfig(

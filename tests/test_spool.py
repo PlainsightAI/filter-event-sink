@@ -146,15 +146,12 @@ class TestDiskSpool(unittest.TestCase):
         self.assertEqual(spool.count(), 0)
 
     def test_unwritable_directory_raises(self):
-        """Test that non-writable directory raises PermissionError"""
-        # Non-writable path
-        unwritable_dir = (
-            "/proc/invalid_spool_test"
-            if os.path.exists("/proc")
-            else "/nonexistent_root_dir/spool"
-        )
-        with self.assertRaises((PermissionError, OSError)):
-            DiskSpool(spool_dir=unwritable_dir, max_bytes=1024)
+        """Test that directory failing writability probe raises PermissionError"""
+        from unittest.mock import patch
+
+        with patch("builtins.open", side_effect=OSError("Read-only file system")):
+            with self.assertRaises(PermissionError):
+                DiskSpool(spool_dir=self.temp_dir, max_bytes=1024)
 
 
 if __name__ == "__main__":
