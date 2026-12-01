@@ -696,6 +696,45 @@ class TestInMemoryFallbackOperations(unittest.TestCase):
         self.assertEqual(len(responses.calls), 1)
         self.assertIsNone(thread.in_memory_batch)
 
+    @responses.activate
+    def test_shutdown_in_memory_retries_transient_failure(self):
+        """Test that in-memory batch retries transient failure during shutdown delivery pass"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=503,
+            headers={'Retry-After': '0.05'},
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='',
+            flush_interval_seconds=100.0,
+            max_retries=3,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        event_queue.put({'topic': 'main', 'data': {'in_memory_shutdown_retry': 1}})
+
+        thread.start()
+        time.sleep(0.05)
+        thread.stop()
+
+        # Should have made 2 attempts (503 then 202) during shutdown
+        self.assertEqual(len(responses.calls), 2)
+        self.assertIsNone(thread.in_memory_batch)
+
 
 if __name__ == '__main__':
     unittest.main()

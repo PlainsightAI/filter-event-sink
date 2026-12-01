@@ -495,7 +495,10 @@ class EventSinkThread(Thread):
                             self.config.retry_backoff_base**attempt,
                         )
                     logger.info(f"Retrying batch {batch_id} in {sleep_time:.1f}s...")
-                    if self.stop_evt.wait(timeout=sleep_time):
+                    if self.stop_evt.is_set():
+                        # During shutdown, stop_evt is already set; sleep directly to allow retries within join timeout
+                        time.sleep(sleep_time)
+                    elif self.stop_evt.wait(timeout=sleep_time):
                         break
                     continue
                 else:
