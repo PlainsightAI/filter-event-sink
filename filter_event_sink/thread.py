@@ -55,6 +55,7 @@ class EventSinkThread(Thread):
         self.next_retry_time = 0.0
         self.consecutive_failures = 0
         self.in_memory_batch: Optional[dict] = None
+        self.in_memory_spool_backlog: list[dict] = []
 
         # On-disk Spool
         self.spool: Optional[DiskSpool] = None
@@ -243,24 +244,42 @@ class EventSinkThread(Thread):
 
         if self.spool:
             # Durable on-disk spool
-            try:
-                self.spool.write_batch(events=events, batch_id=batch_id)
-                logger.debug(
-                    f"Flushed batch {batch_id} ({batch_count} events, {batch_size} bytes) to on-disk spool"
+            # First try flushing any queued in-memory backlog from previous disk write failures
+            self._flush_spool_backlog()
+
+            if not self.in_memory_spool_backlog:
+                try:
+                    self.spool.write_batch(events=events, batch_id=batch_id)
+                    logger.debug(
+                        f"Flushed batch {batch_id} ({batch_count} events, {batch_size} bytes) to on-disk spool"
+                    )
+                    return True
+                except OSError as e:
+                    logger.error(
+                        f"Failed to write batch {batch_id} to spool ({e}); queueing in in-memory backlog"
+                    )
+                    self.in_memory_spool_backlog.append(
+                        {
+                            'batch_id': batch_id,
+                            'events': events,
+                            'created_at': time.time(),
+                        }
+                    )
+                    return False
+                except ValueError as e:
+                    logger.error(
+                        f"Cannot spool batch {batch_id}: {e}; discarding batch"
+                    )
+                    return False
+            else:
+                # Spool write backlog exists; append to maintain strict FIFO order
+                self.in_memory_spool_backlog.append(
+                    {
+                        'batch_id': batch_id,
+                        'events': events,
+                        'created_at': time.time(),
+                    }
                 )
-                return True
-            except OSError as e:
-                logger.error(
-                    f"Failed to write batch {batch_id} to spool ({e}); keeping in memory to retry write"
-                )
-                self.in_memory_batch = {
-                    'batch_id': batch_id,
-                    'events': events,
-                    'created_at': time.time(),
-                }
-                return False
-            except ValueError as e:
-                logger.error(f"Cannot spool batch {batch_id}: {e}; discarding batch")
                 return False
         else:
             # Fallback in-memory mode: preserve FIFO ordering
@@ -278,6 +297,28 @@ class EventSinkThread(Thread):
             }
             return True
 
+    def _flush_spool_backlog(self) -> None:
+        """Attempt to flush in-memory backlog batches into on-disk spool"""
+        if not self.spool or not self.in_memory_spool_backlog:
+            return
+
+        while self.in_memory_spool_backlog:
+            candidate = self.in_memory_spool_backlog[0]
+            try:
+                self.spool.write_batch(
+                    events=candidate['events'],
+                    batch_id=candidate['batch_id'],
+                    created_at=candidate['created_at'],
+                )
+                self.in_memory_spool_backlog.pop(0)
+            except OSError:
+                break
+            except ValueError as e:
+                logger.error(
+                    f"Discarding invalid backlog batch {candidate['batch_id']}: {e}"
+                )
+                self.in_memory_spool_backlog.pop(0)
+
     def _process_pending_batches(self) -> None:
         """Process pending batches from spool or in-memory holding serially"""
         now = time.time()
@@ -286,21 +327,13 @@ class EventSinkThread(Thread):
             return
 
         if self.spool:
-            # If an in-memory batch is held from a transient spool write failure, retry writing to spool
-            if self.in_memory_batch is not None:
-                try:
-                    self.spool.write_batch(
-                        events=self.in_memory_batch['events'],
-                        batch_id=self.in_memory_batch['batch_id'],
-                        created_at=self.in_memory_batch['created_at'],
-                    )
-                    self.in_memory_batch = None
-                except OSError:
-                    # Spool still unwritable; wait for next cycle
-                    return
+            # Try to persist any in-memory backlog if disk is accessible
+            self._flush_spool_backlog()
 
             batches_sent = 0
             max_batches_per_cycle = 5
+
+            # 1. First drain existing on-disk spooled batches in FIFO order
             while (
                 self.spool.count() > 0
                 and time.time() >= self.next_retry_time
@@ -336,6 +369,44 @@ class EventSinkThread(Thread):
                     self.spool.remove_batch(spooled.file_path)
                     self.consecutive_failures = 0
                     self.next_retry_time = 0.0
+
+            # 2. If on-disk spool is empty but backlog exists (e.g. disk remains full/read-only),
+            # deliver directly from in-memory backlog in FIFO order
+            if self.spool.count() == 0 and self.in_memory_spool_backlog:
+                while (
+                    self.in_memory_spool_backlog
+                    and time.time() >= self.next_retry_time
+                    and not self.stop_evt.is_set()
+                    and batches_sent < max_batches_per_cycle
+                ):
+                    candidate = self.in_memory_spool_backlog[0]
+                    batch_id = candidate['batch_id']
+                    events = candidate['events']
+                    status_code, response, exc = self._send_batch_request(
+                        events, batch_id
+                    )
+
+                    if status_code == 202:
+                        self.in_memory_spool_backlog.pop(0)
+                        self.consecutive_failures = 0
+                        self.next_retry_time = 0.0
+                        batches_sent += 1
+                        logger.info(
+                            f"Successfully posted backlog batch {batch_id} ({len(events)} events) to API"
+                        )
+                    elif self._is_retryable_status(status_code, exc):
+                        self._handle_retryable_failure(
+                            status_code, response, exc, batch_id
+                        )
+                        break
+                    else:
+                        err_text = response.text[:500] if response is not None else ""
+                        logger.error(
+                            f"Client error {status_code} for backlog batch {batch_id}, discarding: {err_text}"
+                        )
+                        self.in_memory_spool_backlog.pop(0)
+                        self.consecutive_failures = 0
+                        self.next_retry_time = 0.0
 
         elif self.in_memory_batch:
             batch_id = self.in_memory_batch['batch_id']
@@ -533,6 +604,21 @@ class EventSinkThread(Thread):
                     logger.warning(
                         f"Shutdown: API unavailable ({status_code or exc}). "
                         f"{self.spool.count()} batches remain durable on disk."
+                    )
+                    break
+
+            # If any un-spooled backlog batches remain from disk write failures, attempt to deliver them
+            while self.in_memory_spool_backlog:
+                candidate = self.in_memory_spool_backlog[0]
+                status_code, response, exc = self._send_batch_request(
+                    candidate['events'], candidate['batch_id']
+                )
+                if status_code == 202:
+                    self.in_memory_spool_backlog.pop(0)
+                else:
+                    logger.warning(
+                        f"Shutdown: API unavailable ({status_code or exc}). "
+                        f"{len(self.in_memory_spool_backlog)} backlog batches undelivered."
                     )
                     break
         elif self.in_memory_batch:

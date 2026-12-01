@@ -525,6 +525,64 @@ class TestSpoolThreadOperations(unittest.TestCase):
             thread.stop()
 
     @responses.activate
+    def test_spool_write_failure_preserves_fifo_delivery(self):
+        """Test that repeated OSError in spool.write_batch keeps batches in backlog and delivers all in FIFO order"""
+        from unittest.mock import patch
+
+        received_batch_indices = []
+
+        def capture_callback(request):
+            body = request.body
+            if request.headers.get("Content-Encoding") == "gzip":
+                import gzip
+
+                body = gzip.decompress(body)
+            data = json.loads(body)
+            for ev in data:
+                received_batch_indices.append(ev["data"]["batch_idx"])
+            return (202, {}, "")
+
+        responses.add_callback(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            callback=capture_callback,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=0.05,
+            max_batch_events=1,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+
+        # Mock write_batch to raise OSError simulating disk full/read-only
+        with patch.object(
+            thread.spool, "write_batch", side_effect=OSError("Disk full")
+        ):
+            thread.start()
+            try:
+                for i in range(5):
+                    event_queue.put({'topic': 'main', 'data': {'batch_idx': i}})
+                    time.sleep(0.02)
+
+                # Wait for thread to process and post all batches directly from backlog
+                time.sleep(0.5)
+
+                # All 5 batches must have been delivered in exact FIFO order
+                self.assertEqual(received_batch_indices, [0, 1, 2, 3, 4])
+                self.assertEqual(len(thread.in_memory_spool_backlog), 0)
+            finally:
+                thread.stop()
+
+    @responses.activate
     def test_shutdown_drains_all_queued_events(self):
         """Test that all queued events are completely drained and flushed on shutdown"""
         responses.add(
