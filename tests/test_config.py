@@ -141,6 +141,18 @@ class TestFilterEventSinkConfig(unittest.TestCase):
         normalized_backoff = FilterEventSink.normalize_config(config_bool_backoff)
         self.assertEqual(normalized_backoff.max_retry_backoff_seconds, 60.0)
 
+        # Test spool_max_bytes raised when below batch headroom
+        config_low_cap = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='/tmp/spool',
+            max_batch_size_bytes=5 * 1024 * 1024,
+            spool_max_bytes=1000,
+        )
+        normalized_low_cap = FilterEventSink.normalize_config(config_low_cap)
+        self.assertGreaterEqual(normalized_low_cap.spool_max_bytes, 10 * 1024 * 1024)
+
     def test_batch_size_capping(self):
         """Test that batch size is capped to API limit"""
         config = FilterEventSinkConfig(

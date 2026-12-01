@@ -135,8 +135,8 @@ class EventSinkThread(Thread):
             logger.error(f"Unexpected error in EventSinkThread: {e}", exc_info=True)
 
         finally:
-            # Final drain and flush on shutdown
-            self._drain_queue(timeout=0.0)
+            # Drain all queued events completely on shutdown
+            self._drain_queue_shutdown()
             if self.batch_buffer:
                 logger.info(
                     f"Flushing {len(self.batch_buffer)} remaining events on shutdown"
@@ -167,6 +167,17 @@ class EventSinkThread(Thread):
             try:
                 event = self.event_queue.get_nowait()
                 drained += 1
+                self._add_event_to_batch(event)
+                if self._should_flush():
+                    self._flush_batch()
+            except queue.Empty:
+                break
+
+    def _drain_queue_shutdown(self) -> None:
+        """Completely drain all queued events into batch buffer on shutdown"""
+        while True:
+            try:
+                event = self.event_queue.get_nowait()
                 self._add_event_to_batch(event)
                 if self._should_flush():
                     self._flush_batch()
@@ -240,9 +251,17 @@ class EventSinkThread(Thread):
                 return True
             except OSError as e:
                 logger.error(
-                    f"Failed to write batch {batch_id} to spool ({e}); falling back to direct POST"
+                    f"Failed to write batch {batch_id} to spool ({e}); keeping in memory to retry write"
                 )
-                return self._post_batch(events, batch_id=batch_id)
+                self.in_memory_batch = {
+                    'batch_id': batch_id,
+                    'events': events,
+                    'created_at': time.time(),
+                }
+                return False
+            except ValueError as e:
+                logger.error(f"Cannot spool batch {batch_id}: {e}; discarding batch")
+                return False
         else:
             # Fallback in-memory mode: preserve FIFO ordering
             if self.in_memory_batch is not None:
@@ -267,10 +286,26 @@ class EventSinkThread(Thread):
             return
 
         if self.spool:
+            # If an in-memory batch is held from a transient spool write failure, retry writing to spool
+            if self.in_memory_batch is not None:
+                try:
+                    self.spool.write_batch(
+                        events=self.in_memory_batch['events'],
+                        batch_id=self.in_memory_batch['batch_id'],
+                        created_at=self.in_memory_batch['created_at'],
+                    )
+                    self.in_memory_batch = None
+                except OSError:
+                    # Spool still unwritable; wait for next cycle
+                    return
+
+            batches_sent = 0
+            max_batches_per_cycle = 5
             while (
                 self.spool.count() > 0
                 and time.time() >= self.next_retry_time
                 and not self.stop_evt.is_set()
+                and batches_sent < max_batches_per_cycle
             ):
                 spooled = self.spool.peek_oldest()
                 if not spooled:
@@ -285,6 +320,7 @@ class EventSinkThread(Thread):
                     self.spool.remove_batch(spooled.file_path)
                     self.consecutive_failures = 0
                     self.next_retry_time = 0.0
+                    batches_sent += 1
                     logger.info(
                         f"Successfully posted batch {batch_id} ({len(events)} events) to API"
                     )
@@ -292,7 +328,7 @@ class EventSinkThread(Thread):
                     self._handle_retryable_failure(status_code, response, exc, batch_id)
                     break
                 else:
-                    # Non-retryable client error (e.g., 400, 401, 403, 404, 422)
+                    # Non-retryable client error (e.g., 413 Payload Too Large, 415, 422)
                     err_text = response.text[:500] if response is not None else ""
                     logger.error(
                         f"Client error {status_code} for batch {batch_id}, discarding: {err_text}"
@@ -334,13 +370,17 @@ class EventSinkThread(Thread):
     def _is_retryable_status(
         self, status_code: Optional[int], exc: Optional[Exception]
     ) -> bool:
-        """Determine if a failure is retryable (408, 429, 503, 5xx, or network exception)"""
+        """Determine if a failure is retryable"""
         if exc is not None:
             return True
         if status_code is None:
             return True
         # Retry 408 (Request Timeout), 429 (Too Many Requests), 503 (Service Unavailable), and all 5xx
         if status_code in (408, 429, 503) or status_code >= 500:
+            return True
+        # In spool mode, 400 (pipeline not ready), 401 (auth rotation), 403, and 404 (pipeline provisioning)
+        # describe the pipeline/auth state rather than an invalid batch, so they must be retried with backoff.
+        if self.spool is not None and status_code in (400, 401, 403, 404):
             return True
         return False
 

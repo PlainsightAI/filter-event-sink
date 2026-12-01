@@ -150,6 +150,16 @@ class FilterEventSinkConfig(FilterConfig):
                 f"setting to default (100 MiB)"
             )
             config.spool_max_bytes = DEFAULT_SPOOL_MAX_BYTES
+        elif (
+            config.spool_dir
+            and config.spool_max_bytes < config.max_batch_size_bytes * 2
+        ):
+            min_spool_bytes = max(config.max_batch_size_bytes * 2, 10 * 1024 * 1024)
+            logger.warning(
+                f"spool_max_bytes ({config.spool_max_bytes}) is below minimum batch headroom "
+                f"({min_spool_bytes} bytes). Raising to {min_spool_bytes} bytes."
+            )
+            config.spool_max_bytes = min_spool_bytes
 
         if (
             isinstance(config.max_retry_backoff_seconds, bool)

@@ -242,20 +242,13 @@ class DiskSpool:
         file_size = len(payload_bytes)
 
         with self._lock:
-            # If a single batch is larger than max_bytes, drop it without wiping existing spool
+            # If a single batch is larger than max_bytes, reject it explicitly
             if file_size > self.max_bytes:
                 self.dropped_batches_count += 1
                 self.dropped_events_count += len(events)
-                logger.warning(
+                raise ValueError(
                     f"Batch {batch_id} ({file_size} bytes, {len(events)} events) exceeds "
-                    f"spool max_bytes ({self.max_bytes}); dropping batch without evicting existing spool."
-                )
-                return SpooledBatch(
-                    file_path="",
-                    batch_id=str(batch_id),
-                    events=events,
-                    created_at=created_at,
-                    size_bytes=0,
+                    f"spool max_bytes ({self.max_bytes} bytes)."
                 )
 
             # Enforce capacity before writing new batch

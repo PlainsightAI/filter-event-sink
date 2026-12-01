@@ -132,6 +132,15 @@ class TestDiskSpool(unittest.TestCase):
         peeked2 = spool.peek_oldest()
         self.assertEqual(peeked2.batch_id, "batch-3")
 
+    def test_oversized_batch_raises_value_error(self):
+        """Test that writing a batch larger than spool max_bytes raises ValueError"""
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=100)
+        events = [{"id": "large_event", "data": "x" * 200}]
+
+        with self.assertRaises(ValueError):
+            spool.write_batch(events=events, batch_id="oversized_batch")
+        self.assertEqual(spool.count(), 0)
+
     def test_stale_tmp_cleanup_on_startup(self):
         """Test that leftover .tmp files are cleaned up on initialization"""
         stale_tmp = os.path.join(self.temp_dir, "batch_000000000_leftover.json.tmp")

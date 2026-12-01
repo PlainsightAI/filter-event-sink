@@ -446,13 +446,13 @@ class TestSpoolThreadOperations(unittest.TestCase):
             thread.stop()
 
     @responses.activate
-    def test_client_error_4xx_discarded_from_spool(self):
-        """Test that non-retryable 4xx client errors discard batch from spool"""
+    def test_client_error_413_discarded_from_spool(self):
+        """Test that non-retryable 413 Payload Too Large client error discards batch from spool"""
         responses.add(
             responses.POST,
             'https://api.example.com/filter-pipelines/test/events',
-            status=400,
-            json={'error': 'Invalid CloudEvent format'},
+            status=413,
+            json={'error': 'Payload Too Large'},
         )
 
         config = FilterEventSinkConfig(
@@ -474,12 +474,90 @@ class TestSpoolThreadOperations(unittest.TestCase):
             event_queue.put({'topic': 'main', 'data': {'bad': 'event'}})
             time.sleep(0.5)
 
-            # API called once with 400
+            # API called once with 413
             self.assertEqual(len(responses.calls), 1)
             # Batch should be discarded from spool, not retried
             self.assertEqual(thread.spool.count(), 0)
         finally:
             thread.stop()
+
+    @responses.activate
+    def test_pipeline_errors_retried_in_spool_mode(self):
+        """Test that 401, 404, 400 (pipeline provisioning/auth) are retried in spool mode without deleting the spool"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=401,
+            json={'error': 'Unauthorized'},
+        )
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=0.05,
+            max_batch_events=2,
+            retry_backoff_base=1.1,
+            max_retry_backoff_seconds=0.1,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        thread.start()
+        try:
+            event_queue.put({'topic': 'main', 'data': {'event': 1}})
+            # Wait for retry to succeed
+            time.sleep(0.5)
+
+            # Should have retried and then succeeded
+            self.assertGreaterEqual(len(responses.calls), 2)
+            self.assertEqual(thread.spool.count(), 0)
+        finally:
+            thread.stop()
+
+    @responses.activate
+    def test_shutdown_drains_all_queued_events(self):
+        """Test that all queued events are completely drained and flushed on shutdown"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=100.0,
+            max_batch_events=10,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        event_queue = Queue()
+        # Put 50 events into queue before thread starts
+        for i in range(50):
+            event_queue.put({'topic': 'main', 'data': {'num': i}})
+
+        thread = EventSinkThread(
+            event_queue=event_queue, config=config, stop_evt=Event()
+        )
+        # Immediately stop thread
+        thread.stop_evt.set()
+        # Run cleanup / shutdown pass
+        thread.run()
+
+        # Queue should be completely empty
+        self.assertEqual(event_queue.qsize(), 0)
 
     def test_spool_init_failure_falls_back_to_in_memory(self):
         """Test that DiskSpool init failure falls back to in-memory mode gracefully"""
