@@ -133,8 +133,17 @@ class DiskSpool:
                     except OSError:
                         pass
 
-            # Calculate initial total bytes
+            # Calculate initial total bytes and seed _last_timestamp_ns from newest existing batch file
             self._recalculate_total_bytes()
+            for fname in self._get_batch_files_unlocked():
+                try:
+                    parts = fname.split('_')
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        ts = int(parts[1])
+                        if ts > self._last_timestamp_ns:
+                            self._last_timestamp_ns = ts
+                except Exception:
+                    pass
 
             # Enforce max_bytes cap on startup if existing files exceed it
             self._enforce_capacity(0)
@@ -335,16 +344,21 @@ class DiskSpool:
                         ),
                         size_bytes=file_size,
                     )
-                except Exception as e:
+                except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
                     logger.error(
-                        f"Corrupted or unreadable spool file '{oldest_path}': {e}. Removing."
+                        f"Corrupted or invalid spool file '{oldest_path}': {e}. Removing."
                     )
                     self.dropped_batches_count += 1
                     try:
                         os.remove(oldest_path)
                         self._recalculate_total_bytes()
                     except OSError:
-                        break
+                        pass
+                except OSError as e:
+                    logger.warning(
+                        f"Transient OS error reading spool file '{oldest_path}': {e}"
+                    )
+                    return None
             return None
 
     def remove_batch(self, file_path: str) -> bool:

@@ -171,6 +171,41 @@ class TestDiskSpool(unittest.TestCase):
         self.assertFalse(os.path.exists(bad_path))
         self.assertEqual(spool.total_bytes(), valid.size_bytes)
 
+    def test_peek_oldest_transient_oserror_does_not_delete_file(self):
+        """Test that transient OSError during peek_oldest returns None without deleting the file"""
+        from unittest.mock import patch
+
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+        spool.write_batch(events=[{"id": "ok"}], batch_id="valid-batch")
+
+        with patch("builtins.open", side_effect=OSError("Too many open files")):
+            peeked = spool.peek_oldest()
+            self.assertIsNone(peeked)
+
+        self.assertEqual(spool.count(), 1)
+        self.assertEqual(spool.dropped_batches_count, 0)
+
+        # After transient error resolves, peek_oldest succeeds
+        peeked_after = spool.peek_oldest()
+        self.assertIsNotNone(peeked_after)
+        self.assertEqual(peeked_after.batch_id, "valid-batch")
+
+    def test_setup_spool_dir_seeds_last_timestamp_ns(self):
+        """Test that DiskSpool initialization seeds _last_timestamp_ns from highest existing batch filename"""
+        future_ts = 9999999999999999999
+        future_file = os.path.join(self.temp_dir, f"batch_{future_ts:020d}_future.json")
+        with open(future_file, "w") as f:
+            f.write('{"batch_id": "future", "created_at": 1.0, "events": [{"id": 1}]}')
+
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+        self.assertEqual(spool._last_timestamp_ns, future_ts)
+
+        # Next written batch gets timestamp > future_ts
+        next_batch = spool.write_batch(events=[{"id": 2}], batch_id="next")
+        next_fname = os.path.basename(next_batch.file_path)
+        next_ts = int(next_fname.split("_")[1])
+        self.assertGreater(next_ts, future_ts)
+
     def test_unwritable_directory_raises(self):
         """Test that directory failing writability probe raises PermissionError"""
         from unittest.mock import patch

@@ -192,7 +192,7 @@ class EventSinkThread(Thread):
                 break
 
     def _add_event_to_batch(self, event: dict) -> None:
-        """Add event to batch buffer and update size"""
+        """Add event to batch buffer, updating serialized size and flushing when size limit is reached"""
         cloudevent = build_cloudevent(
             event=event,
             pipeline_id=self.pipeline_id,
@@ -201,8 +201,23 @@ class EventSinkThread(Thread):
         event_json = json.dumps(cloudevent)
         event_size = len(event_json.encode('utf-8'))
 
+        # Single event exceeding maximum batch size can never be accepted by the API
+        if event_size + 2 > self.config.max_batch_size_bytes:
+            logger.error(
+                f"Oversized event ({event_size + 2} bytes) exceeds max_batch_size_bytes "
+                f"({self.config.max_batch_size_bytes}); dropping event"
+            )
+            if self.spool:
+                self.spool.dropped_events_count += 1
+            return
+
+        # If adding this event to existing buffer would exceed max_batch_size_bytes, flush current batch first
+        projected_size = self.batch_size_bytes + event_size + 2
+        if self.batch_buffer and projected_size > self.config.max_batch_size_bytes:
+            self._flush_batch()
+
         self.batch_buffer.append(cloudevent)
-        self.batch_size_bytes += event_size
+        self.batch_size_bytes += event_size + 2
 
     def _should_flush(self) -> bool:
         """Check if batch should be flushed"""
@@ -385,11 +400,11 @@ class EventSinkThread(Thread):
                     logger.info(
                         f"Successfully posted batch {batch_id} ({len(events)} events) to API"
                     )
-                elif self._is_retryable_status(status_code, exc):
+                elif self._is_retryable_status(status_code, exc, response):
                     self._handle_retryable_failure(status_code, response, exc, batch_id)
                     break
                 else:
-                    # Non-retryable client error (e.g., 413 Payload Too Large, 415, 422)
+                    # Non-retryable client error (e.g., 413 Payload Too Large, 415, 422, or 400 bad batch)
                     self._log_client_error(status_code, batch_id, response)
                     self.spool.remove_batch(spooled.file_path)
                     self._reset_retry_state()
@@ -417,7 +432,7 @@ class EventSinkThread(Thread):
                         logger.info(
                             f"Successfully posted backlog batch {batch_id} ({len(events)} events) to API"
                         )
-                    elif self._is_retryable_status(status_code, exc):
+                    elif self._is_retryable_status(status_code, exc, response):
                         self._handle_retryable_failure(
                             status_code, response, exc, batch_id
                         )
@@ -438,7 +453,7 @@ class EventSinkThread(Thread):
                 logger.info(
                     f"Successfully posted in-memory batch {batch_id} ({len(events)} events) to API"
                 )
-            elif self._is_retryable_status(status_code, exc):
+            elif self._is_retryable_status(status_code, exc, response):
                 self._handle_retryable_failure(status_code, response, exc, batch_id)
                 if self.consecutive_failures >= self.config.max_retries:
                     logger.error(
@@ -452,7 +467,10 @@ class EventSinkThread(Thread):
                 self._reset_retry_state()
 
     def _is_retryable_status(
-        self, status_code: Optional[int], exc: Optional[Exception]
+        self,
+        status_code: Optional[int],
+        exc: Optional[Exception],
+        response: Optional[requests.Response] = None,
     ) -> bool:
         """Determine if a failure is retryable"""
         if exc is not None:
@@ -462,10 +480,28 @@ class EventSinkThread(Thread):
         # Retry 408 (Request Timeout), 429 (Too Many Requests), 503 (Service Unavailable), and all 5xx
         if status_code in (408, 429, 503) or status_code >= 500:
             return True
-        # In spool mode, 400 (pipeline not ready), 401 (auth rotation), 403, and 404 (pipeline provisioning)
+        # In spool mode, 401 (auth rotation), 403, and 404 (pipeline provisioning)
         # describe the pipeline/auth state rather than an invalid batch, so they must be retried with backoff.
-        if self.spool is not None and status_code in (400, 401, 403, 404):
-            return True
+        if self.spool is not None:
+            if status_code in (401, 403, 404):
+                return True
+            if status_code == 400:
+                # Differentiate between pipeline not ready ("invalid status") vs invalid batch payload ("invalid events")
+                if response is not None and response.text:
+                    resp_text = response.text.lower()
+                    if (
+                        "invalid status" in resp_text
+                        or "not ready" in resp_text
+                        or "provisioning" in resp_text
+                    ):
+                        return True
+                    if (
+                        "invalid events" in resp_text
+                        or "payload" in resp_text
+                        or "too large" in resp_text
+                    ):
+                        return False
+                return True
         return False
 
     def _handle_retryable_failure(
@@ -554,7 +590,7 @@ class EventSinkThread(Thread):
             if status_code == 202:
                 return True
 
-            if self._is_retryable_status(status_code, exc):
+            if self._is_retryable_status(status_code, exc, response):
                 reason = (
                     f"exception ({exc})" if exc is not None else f"HTTP {status_code}"
                 )
