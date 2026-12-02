@@ -57,6 +57,7 @@ class EventSinkThread(Thread):
         self.consecutive_failures = 0
         self.in_memory_batch: Optional[dict] = None
         self.in_memory_spool_backlog: deque[dict] = deque()
+        self.in_memory_spool_backlog_bytes = 0
         self.max_backlog_batches = 100
 
         # On-disk Spool
@@ -268,22 +269,38 @@ class EventSinkThread(Thread):
 
     def _append_spool_backlog(self, batch_id: str, events: list[dict]) -> None:
         """Append a failed-spool batch to the in-memory backlog with capacity cap"""
-        if len(self.in_memory_spool_backlog) >= self.max_backlog_batches:
+        batch_size = sum(len(json.dumps(e).encode('utf-8')) + 2 for e in events)
+        max_bytes = (
+            self.config.spool_max_bytes
+            if self.config.spool_max_bytes
+            else 100 * 1024 * 1024
+        )
+        while self.in_memory_spool_backlog and (
+            len(self.in_memory_spool_backlog) >= self.max_backlog_batches
+            or self.in_memory_spool_backlog_bytes + batch_size > max_bytes
+        ):
             dropped = self.in_memory_spool_backlog.popleft()
+            dropped_size = dropped.get('size_bytes', 0)
+            self.in_memory_spool_backlog_bytes = max(
+                0, self.in_memory_spool_backlog_bytes - dropped_size
+            )
             if self.spool:
                 self.spool.dropped_batches_count += 1
                 self.spool.dropped_events_count += len(dropped['events'])
             logger.warning(
-                f"In-memory spool backlog cap ({self.max_backlog_batches}) reached; "
-                f"dropping oldest backlog batch {dropped['batch_id']} ({len(dropped['events'])} events)"
+                f"In-memory spool backlog cap reached; dropping oldest backlog batch "
+                f"{dropped['batch_id']} ({len(dropped['events'])} events, {dropped_size} bytes)"
             )
+
         self.in_memory_spool_backlog.append(
             {
                 'batch_id': batch_id,
                 'events': events,
                 'created_at': time.time(),
+                'size_bytes': batch_size,
             }
         )
+        self.in_memory_spool_backlog_bytes += batch_size
 
     def _flush_batch(self) -> bool:
         """Flush current batch to spool or in-memory holding"""
@@ -354,14 +371,20 @@ class EventSinkThread(Thread):
                     batch_id=candidate['batch_id'],
                     created_at=candidate['created_at'],
                 )
-                self.in_memory_spool_backlog.popleft()
+                popped = self.in_memory_spool_backlog.popleft()
+                self.in_memory_spool_backlog_bytes = max(
+                    0, self.in_memory_spool_backlog_bytes - popped.get('size_bytes', 0)
+                )
             except OSError:
                 break
             except ValueError as e:
                 logger.error(
                     f"Discarding invalid backlog batch {candidate['batch_id']}: {e}"
                 )
-                self.in_memory_spool_backlog.popleft()
+                popped = self.in_memory_spool_backlog.popleft()
+                self.in_memory_spool_backlog_bytes = max(
+                    0, self.in_memory_spool_backlog_bytes - popped.get('size_bytes', 0)
+                )
 
     def _process_pending_batches(self) -> None:
         """Process pending batches from spool or in-memory holding serially"""
@@ -426,7 +449,12 @@ class EventSinkThread(Thread):
                     )
 
                     if status_code == 202:
-                        self.in_memory_spool_backlog.popleft()
+                        popped = self.in_memory_spool_backlog.popleft()
+                        self.in_memory_spool_backlog_bytes = max(
+                            0,
+                            self.in_memory_spool_backlog_bytes
+                            - popped.get('size_bytes', 0),
+                        )
                         self._reset_retry_state()
                         batches_sent += 1
                         logger.info(
@@ -439,7 +467,12 @@ class EventSinkThread(Thread):
                         break
                     else:
                         self._log_client_error(status_code, batch_id, response)
-                        self.in_memory_spool_backlog.popleft()
+                        popped = self.in_memory_spool_backlog.popleft()
+                        self.in_memory_spool_backlog_bytes = max(
+                            0,
+                            self.in_memory_spool_backlog_bytes
+                            - popped.get('size_bytes', 0),
+                        )
                         self._reset_retry_state()
 
         elif self.in_memory_batch:
@@ -658,17 +691,29 @@ class EventSinkThread(Thread):
             if self.spool.count() == 0:
                 while self.in_memory_spool_backlog:
                     candidate = self.in_memory_spool_backlog[0]
-                    status_code, response, exc = self._send_batch_request(
-                        candidate['events'], candidate['batch_id']
+                    success = self._post_batch(
+                        candidate['events'],
+                        batch_id=candidate['batch_id'],
                     )
-                    if status_code == 202:
+                    if success:
                         self.in_memory_spool_backlog.popleft()
                     else:
-                        logger.warning(
-                            f"Shutdown: API unavailable ({status_code or exc}). "
-                            f"{len(self.in_memory_spool_backlog)} backlog batches undelivered."
-                        )
                         break
+
+            # Account for any remaining undelivered in-memory backlog batches
+            if self.in_memory_spool_backlog:
+                dropped_cnt = len(self.in_memory_spool_backlog)
+                dropped_evts = sum(
+                    len(b['events']) for b in self.in_memory_spool_backlog
+                )
+                self.spool.dropped_batches_count += dropped_cnt
+                self.spool.dropped_events_count += dropped_evts
+                logger.error(
+                    f"Shutdown: Dropping {dropped_cnt} undelivered in-memory backlog batches "
+                    f"({dropped_evts} events)"
+                )
+                self.in_memory_spool_backlog.clear()
+                self.in_memory_spool_backlog_bytes = 0
         elif self.in_memory_batch:
             success = self._post_batch(
                 self.in_memory_batch['events'],

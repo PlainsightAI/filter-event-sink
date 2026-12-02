@@ -641,6 +641,67 @@ class TestSpoolThreadOperations(unittest.TestCase):
         self.assertEqual(len(thread.in_memory_spool_backlog), 0)
 
     @responses.activate
+    def test_shutdown_accounts_dropped_backlog_when_spool_undelivered(self):
+        """Test that when spool delivery fails on shutdown, backlog batches are recorded as dropped"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=503,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=100.0,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        thread = EventSinkThread(event_queue=Queue(), config=config, stop_evt=Event())
+        thread.spool.write_batch(events=[{'id': 'spooled'}], batch_id="spooled-1")
+        thread._append_spool_backlog(
+            batch_id="backlog-1",
+            events=[{'id': 'b1'}, {'id': 'b2'}],
+        )
+
+        self.assertEqual(thread.spool.count(), 1)
+        self.assertEqual(len(thread.in_memory_spool_backlog), 1)
+
+        thread.stop_evt.set()
+        thread.run()
+
+        # Spooled batch remains on disk
+        self.assertEqual(thread.spool.count(), 1)
+        # Backlog batch was accounted as dropped
+        self.assertEqual(thread.spool.dropped_batches_count, 1)
+        self.assertEqual(thread.spool.dropped_events_count, 2)
+        self.assertEqual(len(thread.in_memory_spool_backlog), 0)
+
+    def test_spool_backlog_byte_capacity_cap(self):
+        """Test that in_memory_spool_backlog drops oldest batches when byte size exceeds spool_max_bytes"""
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            max_batch_size_bytes=100,
+            spool_max_bytes=300,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        thread = EventSinkThread(event_queue=Queue(), config=config, stop_evt=Event())
+
+        for i in range(5):
+            thread._append_spool_backlog(
+                batch_id=f"batch-{i}",
+                events=[{'id': f'evt-{i}', 'data': 'x' * 50}],
+            )
+
+        self.assertLessEqual(thread.in_memory_spool_backlog_bytes, 300)
+        self.assertGreater(thread.spool.dropped_batches_count, 0)
+
+    @responses.activate
     def test_batch_size_framing_never_exceeds_max_batch_size_bytes(self):
         """Test that serialized JSON batch payloads never exceed max_batch_size_bytes even when events cross limits"""
         posted_payload_sizes = []
