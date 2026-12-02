@@ -3,6 +3,14 @@ Event Sink filter release notes
 
 ## [Unreleased]
 
+### Added
+- **On-disk spooling for durability**: Bounded on-disk directory spooling (`spool_dir` / `spool_max_bytes`) to prevent event drops during downstream outages or load shedding. Batches are stored atomically and replayed in oldest-first FIFO order.
+- **Size-capped spool eviction**: Automatic oldest-first batch eviction with logging and counter accounting when the spool capacity cap is reached.
+- **Enhanced retry handling**: Automatically retry HTTP 408 (Request Timeout), 429 (Too Many Requests), 503 (Service Unavailable), 5xx server errors, network errors, and in spool mode pipeline/auth status codes (400 when pipeline is not ready, 401, 403, 404) without giving up after 3 attempts when spooling is active.
+- **Retry-After header support**: Honor `Retry-After` header (numeric seconds or HTTP dates) on retryable responses.
+- **Stable batch ID header**: Send stable `X-Batch-ID` header per batch across all retry attempts.
+- **Graceful in-memory fallback**: Fall back to in-memory buffering when no writable spool directory is configured.
+
 ## v1.1.12 - 2026-11-24
 
 ### Changed

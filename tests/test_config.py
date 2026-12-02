@@ -87,6 +87,72 @@ class TestFilterEventSinkConfig(unittest.TestCase):
         normalized = FilterEventSink.normalize_config(config)
         self.assertEqual(normalized.event_topics, ['detections', 'alerts'])
 
+    def test_spool_configuration_normalization(self):
+        """Test normalization of spool_dir, spool_path, spool_max_bytes"""
+        # Test spool_dir stripped
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='  /tmp/event_spool  ',
+            spool_max_bytes=50 * 1024 * 1024,
+        )
+        normalized = FilterEventSink.normalize_config(config)
+        self.assertEqual(normalized.spool_dir, '/tmp/event_spool')
+        self.assertEqual(normalized.spool_max_bytes, 50 * 1024 * 1024)
+
+        # Test spool_path alias
+        config_alias = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_path='/var/spool/events',
+        )
+        normalized_alias = FilterEventSink.normalize_config(config_alias)
+        self.assertEqual(normalized_alias.spool_dir, '/var/spool/events')
+
+        # Test invalid spool_max_bytes reset to default
+        config_invalid_bytes = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_max_bytes=-100,
+        )
+        normalized_invalid = FilterEventSink.normalize_config(config_invalid_bytes)
+        self.assertEqual(normalized_invalid.spool_max_bytes, 100 * 1024 * 1024)
+
+        # Test boolean spool_max_bytes reset to default
+        config_bool_bytes = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_max_bytes=True,
+        )
+        normalized_bool = FilterEventSink.normalize_config(config_bool_bytes)
+        self.assertEqual(normalized_bool.spool_max_bytes, 100 * 1024 * 1024)
+
+        # Test boolean max_retry_backoff_seconds reset to default
+        config_bool_backoff = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            max_retry_backoff_seconds=True,
+        )
+        normalized_backoff = FilterEventSink.normalize_config(config_bool_backoff)
+        self.assertEqual(normalized_backoff.max_retry_backoff_seconds, 60.0)
+
+        # Test spool_max_bytes raised when below batch headroom
+        config_low_cap = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir='/tmp/spool',
+            max_batch_size_bytes=5 * 1024 * 1024,
+            spool_max_bytes=1000,
+        )
+        normalized_low_cap = FilterEventSink.normalize_config(config_low_cap)
+        self.assertGreaterEqual(normalized_low_cap.spool_max_bytes, 10 * 1024 * 1024)
+
     def test_batch_size_capping(self):
         """Test that batch size is capped to API limit"""
         config = FilterEventSinkConfig(
@@ -172,9 +238,7 @@ class TestFilterEventSinkConfig(unittest.TestCase):
 
         with self.assertLogs('filter_event_sink.config', level='WARNING') as log:
             normalized = FilterEventSink.normalize_config(config)
-            self.assertTrue(
-                any('doubly ephemeral' in msg for msg in log.output)
-            )
+            self.assertTrue(any('doubly ephemeral' in msg for msg in log.output))
         # Should NOT raise - filter continues to work
         self.assertIsNotNone(normalized)
 
