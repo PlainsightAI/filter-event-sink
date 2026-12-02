@@ -8,6 +8,7 @@ import logging
 import queue
 import time
 import uuid
+from collections import deque
 from queue import Queue
 from threading import Event, Thread
 from typing import Optional
@@ -55,7 +56,8 @@ class EventSinkThread(Thread):
         self.next_retry_time = 0.0
         self.consecutive_failures = 0
         self.in_memory_batch: Optional[dict] = None
-        self.in_memory_spool_backlog: list[dict] = []
+        self.in_memory_spool_backlog: deque[dict] = deque()
+        self.max_backlog_batches = 100
 
         # On-disk Spool
         self.spool: Optional[DiskSpool] = None
@@ -145,7 +147,11 @@ class EventSinkThread(Thread):
                 self._flush_batch()
 
             # Attempt a final delivery round on shutdown
-            if self.in_memory_batch or (self.spool and self.spool.count() > 0):
+            if (
+                self.in_memory_batch
+                or self.in_memory_spool_backlog
+                or (self.spool and self.spool.count() > 0)
+            ):
                 self._shutdown_delivery_pass()
 
             # Clean up session
@@ -228,6 +234,42 @@ class EventSinkThread(Thread):
 
         return False
 
+    def _reset_retry_state(self) -> None:
+        """Reset failure counter and retry cooldown after successful delivery or client-error discard"""
+        self.consecutive_failures = 0
+        self.next_retry_time = 0.0
+
+    def _log_client_error(
+        self,
+        status_code: Optional[int],
+        batch_id: str,
+        response: Optional[requests.Response],
+    ) -> None:
+        """Log non-retryable client error details"""
+        err_text = response.text[:500] if response is not None else ""
+        logger.error(
+            f"Client error {status_code} for batch {batch_id}, discarding: {err_text}"
+        )
+
+    def _append_spool_backlog(self, batch_id: str, events: list[dict]) -> None:
+        """Append a failed-spool batch to the in-memory backlog with capacity cap"""
+        if len(self.in_memory_spool_backlog) >= self.max_backlog_batches:
+            dropped = self.in_memory_spool_backlog.popleft()
+            if self.spool:
+                self.spool.dropped_batches_count += 1
+                self.spool.dropped_events_count += len(dropped['events'])
+            logger.warning(
+                f"In-memory spool backlog cap ({self.max_backlog_batches}) reached; "
+                f"dropping oldest backlog batch {dropped['batch_id']} ({len(dropped['events'])} events)"
+            )
+        self.in_memory_spool_backlog.append(
+            {
+                'batch_id': batch_id,
+                'events': events,
+                'created_at': time.time(),
+            }
+        )
+
     def _flush_batch(self) -> bool:
         """Flush current batch to spool or in-memory holding"""
         if not self.batch_buffer:
@@ -258,13 +300,7 @@ class EventSinkThread(Thread):
                     logger.error(
                         f"Failed to write batch {batch_id} to spool ({e}); queueing in in-memory backlog"
                     )
-                    self.in_memory_spool_backlog.append(
-                        {
-                            'batch_id': batch_id,
-                            'events': events,
-                            'created_at': time.time(),
-                        }
-                    )
+                    self._append_spool_backlog(batch_id, events)
                     return False
                 except ValueError as e:
                     logger.error(
@@ -273,21 +309,14 @@ class EventSinkThread(Thread):
                     return False
             else:
                 # Spool write backlog exists; append to maintain strict FIFO order
-                self.in_memory_spool_backlog.append(
-                    {
-                        'batch_id': batch_id,
-                        'events': events,
-                        'created_at': time.time(),
-                    }
-                )
+                self._append_spool_backlog(batch_id, events)
                 return False
         else:
             # Fallback in-memory mode: preserve FIFO ordering
             if self.in_memory_batch is not None:
                 prev = self.in_memory_batch
                 self.in_memory_batch = None
-                self.consecutive_failures = 0
-                self.next_retry_time = 0.0
+                self._reset_retry_state()
                 self._post_batch(prev['events'], batch_id=prev['batch_id'])
 
             self.in_memory_batch = {
@@ -310,14 +339,14 @@ class EventSinkThread(Thread):
                     batch_id=candidate['batch_id'],
                     created_at=candidate['created_at'],
                 )
-                self.in_memory_spool_backlog.pop(0)
+                self.in_memory_spool_backlog.popleft()
             except OSError:
                 break
             except ValueError as e:
                 logger.error(
                     f"Discarding invalid backlog batch {candidate['batch_id']}: {e}"
                 )
-                self.in_memory_spool_backlog.pop(0)
+                self.in_memory_spool_backlog.popleft()
 
     def _process_pending_batches(self) -> None:
         """Process pending batches from spool or in-memory holding serially"""
@@ -351,8 +380,7 @@ class EventSinkThread(Thread):
                 if status_code == 202:
                     # Success
                     self.spool.remove_batch(spooled.file_path)
-                    self.consecutive_failures = 0
-                    self.next_retry_time = 0.0
+                    self._reset_retry_state()
                     batches_sent += 1
                     logger.info(
                         f"Successfully posted batch {batch_id} ({len(events)} events) to API"
@@ -362,13 +390,9 @@ class EventSinkThread(Thread):
                     break
                 else:
                     # Non-retryable client error (e.g., 413 Payload Too Large, 415, 422)
-                    err_text = response.text[:500] if response is not None else ""
-                    logger.error(
-                        f"Client error {status_code} for batch {batch_id}, discarding: {err_text}"
-                    )
+                    self._log_client_error(status_code, batch_id, response)
                     self.spool.remove_batch(spooled.file_path)
-                    self.consecutive_failures = 0
-                    self.next_retry_time = 0.0
+                    self._reset_retry_state()
 
             # 2. If on-disk spool is empty but backlog exists (e.g. disk remains full/read-only),
             # deliver directly from in-memory backlog in FIFO order
@@ -387,9 +411,8 @@ class EventSinkThread(Thread):
                     )
 
                     if status_code == 202:
-                        self.in_memory_spool_backlog.pop(0)
-                        self.consecutive_failures = 0
-                        self.next_retry_time = 0.0
+                        self.in_memory_spool_backlog.popleft()
+                        self._reset_retry_state()
                         batches_sent += 1
                         logger.info(
                             f"Successfully posted backlog batch {batch_id} ({len(events)} events) to API"
@@ -400,13 +423,9 @@ class EventSinkThread(Thread):
                         )
                         break
                     else:
-                        err_text = response.text[:500] if response is not None else ""
-                        logger.error(
-                            f"Client error {status_code} for backlog batch {batch_id}, discarding: {err_text}"
-                        )
-                        self.in_memory_spool_backlog.pop(0)
-                        self.consecutive_failures = 0
-                        self.next_retry_time = 0.0
+                        self._log_client_error(status_code, batch_id, response)
+                        self.in_memory_spool_backlog.popleft()
+                        self._reset_retry_state()
 
         elif self.in_memory_batch:
             batch_id = self.in_memory_batch['batch_id']
@@ -415,8 +434,7 @@ class EventSinkThread(Thread):
 
             if status_code == 202:
                 self.in_memory_batch = None
-                self.consecutive_failures = 0
-                self.next_retry_time = 0.0
+                self._reset_retry_state()
                 logger.info(
                     f"Successfully posted in-memory batch {batch_id} ({len(events)} events) to API"
                 )
@@ -427,16 +445,11 @@ class EventSinkThread(Thread):
                         f"Failed to post in-memory batch {batch_id} after {self.config.max_retries} attempts, dropping"
                     )
                     self.in_memory_batch = None
-                    self.consecutive_failures = 0
-                    self.next_retry_time = 0.0
+                    self._reset_retry_state()
             else:
-                err_text = response.text[:500] if response is not None else ""
-                logger.error(
-                    f"Client error {status_code} for batch {batch_id}, discarding: {err_text}"
-                )
+                self._log_client_error(status_code, batch_id, response)
                 self.in_memory_batch = None
-                self.consecutive_failures = 0
-                self.next_retry_time = 0.0
+                self._reset_retry_state()
 
     def _is_retryable_status(
         self, status_code: Optional[int], exc: Optional[Exception]
@@ -575,10 +588,7 @@ class EventSinkThread(Thread):
                 else:
                     break
             else:
-                err_text = response.text[:500] if response is not None else ""
-                logger.error(
-                    f"Client error {status_code}, not retrying batch {batch_id}: {err_text}"
-                )
+                self._log_client_error(status_code, batch_id, response)
                 return False
 
         logger.error(
@@ -608,19 +618,21 @@ class EventSinkThread(Thread):
                     break
 
             # If any un-spooled backlog batches remain from disk write failures, attempt to deliver them
-            while self.in_memory_spool_backlog:
-                candidate = self.in_memory_spool_backlog[0]
-                status_code, response, exc = self._send_batch_request(
-                    candidate['events'], candidate['batch_id']
-                )
-                if status_code == 202:
-                    self.in_memory_spool_backlog.pop(0)
-                else:
-                    logger.warning(
-                        f"Shutdown: API unavailable ({status_code or exc}). "
-                        f"{len(self.in_memory_spool_backlog)} backlog batches undelivered."
+            # Only deliver backlog if on-disk spool is empty to maintain strict FIFO ordering
+            if self.spool.count() == 0:
+                while self.in_memory_spool_backlog:
+                    candidate = self.in_memory_spool_backlog[0]
+                    status_code, response, exc = self._send_batch_request(
+                        candidate['events'], candidate['batch_id']
                     )
-                    break
+                    if status_code == 202:
+                        self.in_memory_spool_backlog.popleft()
+                    else:
+                        logger.warning(
+                            f"Shutdown: API unavailable ({status_code or exc}). "
+                            f"{len(self.in_memory_spool_backlog)} backlog batches undelivered."
+                        )
+                        break
         elif self.in_memory_batch:
             success = self._post_batch(
                 self.in_memory_batch['events'],

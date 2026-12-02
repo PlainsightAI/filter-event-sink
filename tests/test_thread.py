@@ -582,6 +582,64 @@ class TestSpoolThreadOperations(unittest.TestCase):
             finally:
                 thread.stop()
 
+    def test_spool_backlog_capacity_cap_drops_oldest(self):
+        """Test that in_memory_spool_backlog caps max batches and drops oldest"""
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        thread = EventSinkThread(event_queue=Queue(), config=config, stop_evt=Event())
+        thread.max_backlog_batches = 3
+
+        for i in range(5):
+            thread._append_spool_backlog(
+                batch_id=f"batch-{i}",
+                events=[{'id': f'evt-{i}'}],
+            )
+
+        self.assertEqual(len(thread.in_memory_spool_backlog), 3)
+        self.assertEqual(thread.spool.dropped_batches_count, 2)
+        self.assertEqual(thread.spool.dropped_events_count, 2)
+        remaining_ids = [b['batch_id'] for b in thread.in_memory_spool_backlog]
+        self.assertEqual(remaining_ids, ["batch-2", "batch-3", "batch-4"])
+
+    @responses.activate
+    def test_shutdown_delivers_spool_backlog_when_spool_empty(self):
+        """Test that shutdown delivery pass flushes in_memory_spool_backlog when spool count is 0"""
+        responses.add(
+            responses.POST,
+            'https://api.example.com/filter-pipelines/test/events',
+            status=202,
+        )
+
+        config = FilterEventSinkConfig(
+            api_endpoint='https://api.example.com/filter-pipelines/test/events',
+            api_token='ps_test',
+            pipeline_id='test-pipeline-id',
+            spool_dir=self.temp_dir,
+            flush_interval_seconds=100.0,
+        )
+        config = FilterEventSink.normalize_config(config)
+
+        thread = EventSinkThread(event_queue=Queue(), config=config, stop_evt=Event())
+        thread._append_spool_backlog(
+            batch_id="backlog-shutdown-1",
+            events=[{'id': 'evt-backlog'}],
+        )
+
+        self.assertEqual(thread.spool.count(), 0)
+        self.assertEqual(len(thread.in_memory_spool_backlog), 1)
+
+        thread.stop_evt.set()
+        thread.run()
+
+        self.assertEqual(len(responses.calls), 1)
+        self.assertEqual(len(thread.in_memory_spool_backlog), 0)
+
     @responses.activate
     def test_shutdown_drains_all_queued_events(self):
         """Test that all queued events are completely drained and flushed on shutdown"""

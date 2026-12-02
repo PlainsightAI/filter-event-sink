@@ -154,6 +154,23 @@ class TestDiskSpool(unittest.TestCase):
         self.assertFalse(os.path.exists(stale_tmp))
         self.assertEqual(spool.count(), 0)
 
+    def test_peek_oldest_skips_and_removes_corrupted_files(self):
+        """Test that peek_oldest removes corrupted/invalid JSON files and returns next valid batch"""
+        spool = DiskSpool(spool_dir=self.temp_dir, max_bytes=1024 * 1024)
+        bad_path = os.path.join(self.temp_dir, "batch_00000000000000000001_bad.json")
+        with open(bad_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt json")
+
+        valid = spool.write_batch(events=[{"id": "ok"}], batch_id="valid-batch")
+        spool._recalculate_total_bytes()
+
+        peeked = spool.peek_oldest()
+        self.assertIsNotNone(peeked)
+        self.assertEqual(peeked.batch_id, "valid-batch")
+        self.assertEqual(spool.dropped_batches_count, 1)
+        self.assertFalse(os.path.exists(bad_path))
+        self.assertEqual(spool.total_bytes(), valid.size_bytes)
+
     def test_unwritable_directory_raises(self):
         """Test that directory failing writability probe raises PermissionError"""
         from unittest.mock import patch
